@@ -687,7 +687,7 @@ fn review_script_mark_relink(app: &mut FilmcraftApp, ctx: &egui::Context, d: &mu
     let mut confirm = false;
     let mut cancel = false;
     egui::Window::new(tl!("Review Script marks")).collapsible(false).resizable(false).show(ctx, |ui| {
-        ui.label(tl!("FilmCraft cannot confirm this is the same footage used by linked Script takes."));
+        ui.label(tl!("Fogbreak Film cannot confirm this is the same footage used by linked Script takes."));
         ui.label(tl!("If it is the same footage, confirm the relink to preserve their marks. Otherwise cancel and replace the takes in Script."));
         ui.label(path);
         ui.horizontal(|ui| {
