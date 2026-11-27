@@ -29,7 +29,6 @@ mod web {
     use filmcraft_engine::Session;
     use filmcraft_ui_egui::{FilmcraftApp, ThemeKind};
     use serde_json::{Value, json};
-    use wasm_bindgen::JsCast as _;
 
     use crate::{audio, fs, host_bridge, import, opfs, recovery, theme, webcodecs};
 

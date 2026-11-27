@@ -96,7 +96,8 @@ use dock::{LayoutExt as _, PanelKind};
 use frames::{FrameKey, FrameServer, Target};
 use native_dialogs::FileDialog;
 use state::UiState;
-use theme::{ThemeKind, Tokens};
+pub use theme::ThemeKind;
+use theme::Tokens;
 
 mod app;
 mod audio;
