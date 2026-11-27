@@ -1,11 +1,10 @@
 kind = "app"
 categories = ["AudioVideo", "Video", "AudioVideoEditing"]
-icon = "assets/app-icon/hicolor/256x256/apps/ai.storyteller.filmcraft.png"
 
 [linux.x86_64]
-asset = "filmcraft-{version}-linux-x86_64.tar.gz"
-exec = "filmcraft-{version}-linux-x86_64/bin/filmcraft"
+asset = "fogbreak-film-{version}-linux-x86_64.tar.gz"
+exec = "fogbreak-film-{version}-linux-x86_64/bin/fogbreak-film"
 
 [linux.aarch64]
-asset = "filmcraft-{version}-linux-aarch64.tar.gz"
-exec = "filmcraft-{version}-linux-aarch64/bin/filmcraft"
+asset = "fogbreak-film-{version}-linux-aarch64.tar.gz"
+exec = "fogbreak-film-{version}-linux-aarch64/bin/fogbreak-film"

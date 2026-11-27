@@ -13,8 +13,6 @@ mod build_channel;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../../assets/app-icon/filmcraft.ico");
-    println!("cargo:rerun-if-changed=../../assets/app-icon/filmcraft-nightly.ico");
     println!("cargo:rerun-if-env-changed=FILMCRAFT_REQUIRE_WINRES");
     println!("cargo:rerun-if-env-changed=FILMCRAFT_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=FILMCRAFT_VERSION");
@@ -70,12 +68,12 @@ fn main() {
 mod windows {
     pub fn embed_resources(nightly: bool, version: &str) {
         let mut res = winresource::WindowsResource::new();
-        res.set_icon(super::build_channel::windows_icon_path(nightly))
-            .set("ProductName", if nightly { "FilmCraft Nightly" } else { "FilmCraft" })
-            .set("FileDescription", if nightly { "FilmCraft Nightly video editor" } else { "FilmCraft video editor" })
-            .set("LegalCopyright", "Copyright (c) the FilmCraft contributors. MIT OR Apache-2.0.")
+        res.set("ProductName", if nightly { "Fogbreak Film Nightly" } else { "Fogbreak Film" })
+            .set("FileDescription", if nightly { "Fogbreak Film Nightly video editor" } else { "Fogbreak Film video editor" })
+            .set("LegalCopyright", "Copyright (c) the contributors. MIT OR Apache-2.0.")
             .set("OriginalFilename", "filmcraft.exe")
             .set("InternalName", "filmcraft");
+        let _ = super::build_channel::windows_icon_path(nightly);
         if nightly {
             // The Launcher verifies the PE ProductVersion against the exact feed identity, not FileVersion.
             res.set("ProductVersion", version);

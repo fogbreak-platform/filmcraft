@@ -137,8 +137,8 @@ pub const COMMANDS: &[UiCommand] = &[
     uic!("app.quit", "Quit FilmCraft", [], Some("Cmd+Q")),
 ];
 
-/// FilmCraft's documentation (Help ▸ FilmCraft Help…, F1).
-pub const HELP_URL: &str = "https://github.com/storytold/filmcraft/tree/main/docs";
+/// Fogbreak Film documentation link.
+pub const HELP_URL: &str = "https://fogbreak.io";
 
 const HEIGHT_STEP: f32 = 12.0;
 const MIN_TRACK_H: f32 = 24.0;
