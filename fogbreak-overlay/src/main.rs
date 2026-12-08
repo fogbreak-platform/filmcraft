@@ -1,4 +1,12 @@
 //! Fogbreak Film in the browser (wasm32): `<canvas data-host="page">` host over full `FilmcraftApp`.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 #[cfg(target_arch = "wasm32")]
@@ -12,6 +20,8 @@ pub mod host_bridge;
 #[cfg(target_arch = "wasm32")]
 pub mod import;
 #[cfg(target_arch = "wasm32")]
+pub mod mount;
+#[cfg(target_arch = "wasm32")]
 pub mod opfs;
 #[cfg(target_arch = "wasm32")]
 pub mod recovery;
@@ -22,15 +32,22 @@ pub mod theme;
 pub mod webcodecs;
 
 #[cfg(target_arch = "wasm32")]
+pub use mount::mount_canvas;
+
+#[cfg(target_arch = "wasm32")]
 mod web {
     use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
     use filmcraft_engine::Session;
     use filmcraft_ui_egui::{FilmcraftApp, ThemeKind};
+    use fogbreak_craft_mount::{MountOptions, PanelSlice};
+    use fogbreak_craft_theme::EmbeddedChrome;
     use serde_json::{Value, json};
+    use wasm_bindgen::JsValue;
 
-    use crate::{audio, fs, host_bridge, import, opfs, recovery, theme, webcodecs};
+    use crate::{audio, fs, host_bridge, import, mount, opfs, recovery, theme, webcodecs};
 
     pub type Action = Box<dyn FnOnce(&mut WebApp, &egui::Context)>;
 
@@ -75,11 +92,35 @@ mod web {
         pub app: FilmcraftApp,
         pub audio: Option<audio::Handle>,
         pub autosave: recovery::Autosave,
+        pub chrome: EmbeddedChrome,
+        pub panel_slice: PanelSlice,
         canvas: web_sys::HtmlCanvasElement,
         actions: host_bridge::ActionQueue,
         written: Arc<Mutex<Vec<String>>>,
         last_dirty: Option<bool>,
         dark_state: Arc<Mutex<bool>>,
+    }
+
+    struct RunnerApp(Rc<RefCell<WebApp>>);
+
+    impl eframe::App for RunnerApp {
+        fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+            if let Ok(mut w) = self.0.try_borrow_mut() {
+                w.raw_input_hook(ctx, raw_input);
+            }
+        }
+
+        fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+            if let Ok(mut w) = self.0.try_borrow_mut() {
+                w.logic(ctx, frame);
+            }
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+            if let Ok(mut w) = self.0.try_borrow_mut() {
+                w.ui(ui, frame);
+            }
+        }
     }
 
     impl eframe::App for WebApp {
@@ -92,7 +133,13 @@ mod web {
             for f in queued {
                 f(self, ctx);
             }
-            host_bridge::process_actions(&mut self.app, ctx, &self.canvas, &self.actions, &self.dark_state);
+            host_bridge::process_actions(
+                &mut self.app,
+                ctx,
+                &self.canvas,
+                &self.actions,
+                &self.dark_state,
+            );
             self.app.logic_inner(ctx);
             let dark = *self.dark_state.lock().unwrap_or_else(|e| e.into_inner());
             theme::apply_palette(ctx, dark);
@@ -100,7 +147,11 @@ mod web {
                 ctx.request_repaint();
             }
             self.flush_saves();
-            host_bridge::emit_dirty(&self.canvas, self.app.session.is_dirty(), &mut self.last_dirty);
+            host_bridge::emit_dirty(
+                &self.canvas,
+                self.app.session.is_dirty(),
+                &mut self.last_dirty,
+            );
             if let Some(a) = &self.audio {
                 a.pump();
             }
@@ -118,7 +169,8 @@ mod web {
 
     impl WebApp {
         fn flush_saves(&self) {
-            let paths = std::mem::take(&mut *self.written.lock().unwrap_or_else(|e| e.into_inner()));
+            let paths =
+                std::mem::take(&mut *self.written.lock().unwrap_or_else(|e| e.into_inner()));
             for path in paths {
                 let Some(bytes) = fs::mem_bytes(&path) else { continue };
                 let name = path.rsplit('/').next().unwrap_or(&path);
@@ -135,7 +187,10 @@ mod web {
             .is_some_and(|p| p.has(name))
     }
 
-    fn init_session(recovered: Option<(String, Vec<u8>)>, demo: bool) -> (Session, Option<String>) {
+    fn init_session(
+        recovered: Option<(String, Vec<u8>)>,
+        demo: bool,
+    ) -> (Session, Option<String>) {
         let mut session = Session::new(Arc::new(fs::WebServices));
         if let Some((name, bytes)) = recovered {
             let path = format!("/recovered/{name}");
@@ -150,14 +205,17 @@ mod web {
         (session, None)
     }
 
-    fn build_shell(
-        cc: &eframe::CreationContext<'_>,
+    struct ShellInit {
         canvas: web_sys::HtmlCanvasElement,
-        dark: bool,
+        mount_opts: MountOptions,
+        chrome: EmbeddedChrome,
         recovered: Option<(String, Vec<u8>)>,
         restored: usize,
         demo: bool,
-    ) -> WebApp {
+        audio_host: Option<JsValue>,
+    }
+
+    fn build_shell(cc: &eframe::CreationContext<'_>, init: ShellInit) -> Rc<RefCell<WebApp>> {
         filmcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
         filmcraft_ui_egui::install_ime_reset_callbacks(&cc.egui_ctx);
         set_context(cc.egui_ctx.clone());
@@ -167,19 +225,29 @@ mod web {
         let written = Arc::new(Mutex::new(Vec::new()));
         let written_hook = written.clone();
         fs::set_on_write(move |path, _| {
-            written_hook.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_string());
+            written_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(path.to_string());
             repaint();
         });
 
         webcodecs::install();
-        let (session, toast) = init_session(recovered, demo);
+        let (session, toast) = init_session(init.recovered, init.demo);
         let mut app = FilmcraftApp::new(session);
         import::install_hooks(&mut app);
         app.hooks.system_languages = Some(Box::new(|| {
             web_sys::window()
-                .map(|w| w.navigator().languages().iter().filter_map(|v| v.as_string()).collect())
+                .map(|w| {
+                    w.navigator()
+                        .languages()
+                        .iter()
+                        .filter_map(|v| v.as_string())
+                        .collect()
+                })
                 .unwrap_or_default()
         }));
+        let dark = init.mount_opts.dark;
         app.set_theme(&cc.egui_ctx, if dark { ThemeKind::Dark } else { ThemeKind::Light });
         theme::apply_palette(&cc.egui_ctx, dark);
 
@@ -188,23 +256,30 @@ mod web {
         if let Some(t) = toast {
             app.status(t);
         }
-        let backend = cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.get_info().backend);
+        let backend = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|rs| rs.adapter.get_info().backend);
         if let Some(rs) = cc.wgpu_render_state.clone()
             && backend == Some(eframe::wgpu::Backend::BrowserWebGpu)
             && !query_flag("cpu")
         {
             app.set_wgpu(rs);
         }
-        let audio = audio::Handle::new();
+        let audio = audio::Handle::new_with_host(
+            init.mount_opts.audio_host_id.clone(),
+            init.audio_host,
+            init.mount_opts.audio_sample_rate_hz,
+        );
         if let Some(a) = &audio {
             app.audio = Some(Box::new(a.clone()));
         }
-        set_info("restoredMedia", json!(restored));
+        set_info("restoredMedia", json!(init.restored));
 
         let actions = host_bridge::ActionQueue::default();
         let dark_state = Arc::new(Mutex::new(dark));
         let host_ctx = host_bridge::HostContext {
-            canvas: canvas.clone(),
+            canvas: init.canvas.clone(),
             ctx: cc.egui_ctx.clone(),
             requests: tx,
             actions: actions.clone(),
@@ -212,71 +287,120 @@ mod web {
         };
         host_bridge::listen_open_and_theme(&host_ctx);
         host_bridge::install_host_rpc(&host_ctx);
-        host_bridge::emit_ready(&canvas);
+        host_bridge::emit_ready(&init.canvas);
 
-        WebApp {
+        let mut web_app = WebApp {
             app,
             audio,
             autosave: recovery::Autosave::default(),
-            canvas,
+            chrome: init.chrome,
+            panel_slice: init.mount_opts.panel_slice,
+            canvas: init.canvas,
             actions,
             written,
             last_dirty: None,
             dark_state,
+        };
+        mount::apply_slice_and_chrome(&mut web_app, init.mount_opts.panel_slice, init.chrome);
+        let shared = Rc::new(RefCell::new(web_app));
+        mount::register_primary(Rc::clone(&shared), host_ctx);
+        shared
+    }
+
+    pub async fn start_primary_mount(
+        canvas: web_sys::HtmlCanvasElement,
+        mount_opts: MountOptions,
+        chrome: EmbeddedChrome,
+        audio_host: Option<JsValue>,
+    ) -> Result<(), JsValue> {
+        eframe::WebLogger::init(log::LevelFilter::Info).ok();
+        theme::sync_document_theme(mount_opts.dark);
+
+        let canvas_for_err = canvas.clone();
+        let recovered = if query_flag("fresh") || query_flag("norecover") {
+            None
+        } else {
+            recovery::load_snapshot().await
+        };
+        let restored = if opfs::available() && !query_flag("fresh") {
+            recovery::restore_media().await
+        } else {
+            0
+        };
+        webcodecs::probe().await;
+        if let Err(err) = import::install_drop_handlers() {
+            log::warn!("drop handlers unavailable: {err:?}");
         }
+
+        // Enforce WgpuSetup::Existing only (never allocate a second WebGL context outside @fogbreak/gpu-budget).
+        let web_options = eframe::WebOptions::default();
+        let demo = !query_flag("empty");
+
+        let audio_cell = Rc::new(RefCell::new(audio_host));
+        let started = eframe::WebRunner::new()
+            .start(
+                canvas.clone(),
+                web_options,
+                Box::new(move |cc| {
+                    let host = audio_cell.borrow_mut().take();
+                    let shared = build_shell(
+                        cc,
+                        ShellInit {
+                            canvas,
+                            mount_opts,
+                            chrome,
+                            recovered,
+                            restored,
+                            demo,
+                            audio_host: host,
+                        },
+                    );
+                    Ok(Box::new(RunnerApp(shared)))
+                }),
+            )
+            .await;
+
+        finish_boot(&canvas_for_err, started.clone());
+        started
     }
 
     pub fn run() {
-        eframe::WebLogger::init(log::LevelFilter::Info).ok();
+        let Some(canvas) = host_bridge::find_page_canvas() else {
+            // Module loaded for explicit mount_canvas(canvas, opts); do not steal or fail.
+            return;
+        };
         let dark = theme::initial_dark_mode();
-        theme::sync_document_theme(dark);
-
+        let embedded = canvas
+            .get_attribute("data-embedded-chrome")
+            .is_some_and(|v| v == "true");
+        let chrome = if embedded {
+            EmbeddedChrome::embedded()
+        } else {
+            EmbeddedChrome::standalone()
+        };
+        let opts = MountOptions {
+            engine_id: mount::ENGINE_ID.to_string(),
+            embedded_chrome: embedded,
+            dark,
+            ..MountOptions::default()
+        };
         wasm_bindgen_futures::spawn_local(async move {
-            let Some(canvas) = host_bridge::find_page_canvas() else {
-                log::error!("missing <canvas data-host=\"page\" data-engine=\"fogbreak-film\">");
-                return;
-            };
-            let canvas_for_err = canvas.clone();
-            let recovered = if query_flag("fresh") || query_flag("norecover") {
-                None
-            } else {
-                recovery::load_snapshot().await
-            };
-            let restored = if opfs::available() && !query_flag("fresh") {
-                recovery::restore_media().await
-            } else {
-                0
-            };
-            webcodecs::probe().await;
-            if let Err(err) = import::install_drop_handlers() {
-                log::warn!("drop handlers unavailable: {err:?}");
-            }
-
-            let mut web_options = eframe::WebOptions::default();
-            if query_flag("webgl")
-                && let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut web_options.wgpu_options.wgpu_setup
-            {
-                c.instance_descriptor.backends = eframe::wgpu::Backends::GL;
-            }
-            let demo = !query_flag("empty");
-
-            let started = eframe::WebRunner::new()
-                .start(
-                    canvas.clone(),
-                    web_options,
-                    Box::new(move |cc| {
-                        Ok(Box::new(build_shell(cc, canvas, dark, recovered, restored, demo)))
-                    }),
-                )
-                .await;
-
-            finish_boot(&canvas_for_err, started);
+            let _ = start_primary_mount(canvas, opts, chrome, None).await;
         });
     }
 
-    fn finish_boot(canvas: &web_sys::HtmlCanvasElement, started: Result<(), wasm_bindgen::JsValue>) {
-        let msg = started.as_ref().err().map(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")));
-        if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("fogbreak_loading")) {
+    fn finish_boot(
+        canvas: &web_sys::HtmlCanvasElement,
+        started: Result<(), wasm_bindgen::JsValue>,
+    ) {
+        let msg = started
+            .as_ref()
+            .err()
+            .map(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")));
+        if let Some(el) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("fogbreak_loading"))
+        {
             match &msg {
                 None => el.remove(),
                 Some(err) => el.set_text_content(Some(&format!("Failed to start: {err}"))),

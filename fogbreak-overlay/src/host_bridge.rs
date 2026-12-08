@@ -65,13 +65,10 @@ pub struct HostContext {
 pub fn find_page_canvas() -> Option<HtmlCanvasElement> {
     let doc = web_sys::window()?.document()?;
     let sel = format!("canvas[data-host=\"page\"][data-engine=\"{ENGINE_ID}\"]");
-    if let Ok(Some(el)) = doc.query_selector(&sel)
-        && let Ok(c) = el.dyn_into::<HtmlCanvasElement>()
-    {
-        return Some(c);
-    }
-    doc.get_element_by_id("fogbreak_canvas")
-        .and_then(|e| e.dyn_into::<HtmlCanvasElement>().ok())
+    doc.query_selector(&sel)
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
 }
 
 fn event_prefix(canvas: &HtmlCanvasElement) -> String {
@@ -353,6 +350,11 @@ async fn run_request(host: HostContext, method: String, params: Value) -> Value 
                 send_control(&host, "ui.inspect", json!({})).await
             }
         }
+        "io.formats" => json!({ "ok": true, "result": io_formats_json() }),
+        "io.import" => handle_rpc_io_import(&host, &params),
+        "io.export" => handle_rpc_io_export(&host, &params).await,
+        "selection.hitTest" => crate::mount::rpc_hit_test(&params),
+        "beforeStop.readbackReceipt" => crate::mount::rpc_readback_receipt(&params),
         _ => send_control(&host, &method, params).await,
     }
 }
@@ -485,14 +487,125 @@ fn install_inspect_methods(obj: &js_sys::Object, host: &HostContext) {
     });
 }
 
+pub fn io_formats_json() -> Value {
+    json!({
+        "open": ["fcproj", "mp4", "mov", "mkv", "webm", "wav", "mp3", "aac", "flac", "png", "jpg", "jpeg", "srt", "vtt"],
+        "export": ["fcproj", "mp4", "mov", "wav", "aiff", "png", "gif"]
+    })
+}
+
+fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
+    let clean = input.split_once("base64,").map_or(input, |(_, tail)| tail).trim();
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in clean.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 byte".to_string()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_bytes_from_json(params: &Value) -> Result<Vec<u8>, String> {
+    if let Some(b64) = params.get("base64").or_else(|| params.get("bytesBase64")).and_then(Value::as_str) {
+        return decode_base64_str(b64);
+    }
+    if let Some(arr) = params.get("bytes").or_else(|| params.get("data")).and_then(Value::as_array) {
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            let n = v.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("byte array values must be 0..=255")?;
+            out.push(n);
+        }
+        return Ok(out);
+    }
+    if let Some(text) = params.get("text").or_else(|| params.get("content")).and_then(Value::as_str) {
+        return Ok(text.as_bytes().to_vec());
+    }
+    Err("io.import requires base64, bytes, data, or text".to_string())
+}
+
+fn handle_rpc_io_import(host: &HostContext, params: &Value) -> Value {
+    let raw_name = params
+        .get("name")
+        .or_else(|| params.get("filename"))
+        .and_then(Value::as_str)
+        .unwrap_or("media.fcproj");
+    let name = sanitize_name(raw_name);
+    let bytes = match parse_bytes_from_json(params) {
+        Ok(b) => b,
+        Err(err) => return json!({ "ok": false, "error": err }),
+    };
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_OPEN_BYTES {
+        return json!({ "ok": false, "error": "file exceeds size limit" });
+    }
+    let byte_len = bytes.len();
+    dispatch_open_bytes(name.clone(), bytes);
+    host.ctx.request_repaint();
+    json!({ "ok": true, "result": { "ok": true, "name": name, "byteLength": byte_len } })
+}
+
+async fn handle_rpc_io_export(host: &HostContext, params: &Value) -> Value {
+    let format = params
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("fcproj")
+        .to_ascii_lowercase();
+    let deliver_save_flag = params
+        .get("deliverSave")
+        .or_else(|| params.get("download"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let slot: ExportSlot = Arc::new(Mutex::new(None));
+    host.actions.push(HostAction::Export {
+        format: format.clone(),
+        slot: slot.clone(),
+        deliver_save: deliver_save_flag,
+    });
+    host.ctx.request_repaint();
+    for _ in 0..600 {
+        if let Some(res) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return match res {
+                Ok(exp) => json!({
+                    "ok": true,
+                    "result": {
+                        "ok": true,
+                        "name": exp.name,
+                        "format": format,
+                        "mime": exp.mime,
+                        "byteLength": exp.bytes.len(),
+                        "bytes": exp.bytes,
+                    }
+                }),
+                Err(err) => json!({ "ok": false, "error": err }),
+            };
+        }
+        sleep(POLL_MS).await;
+    }
+    json!({ "ok": false, "error": "export timed out" })
+}
+
+pub async fn dispatch_rpc_request(host: HostContext, method: String, params: Value) -> Value {
+    run_request(host, method, params).await
+}
+
 fn build_io_object(host: &HostContext) -> js_sys::Object {
     let io_obj = js_sys::Object::new();
-    install_sync_fn(&io_obj, "formats", |_, _| {
-        js_from_json(&json!({
-            "open": ["fcproj", "mp4", "mov", "mkv", "webm", "wav", "mp3", "aac", "flac", "png", "jpg", "jpeg", "srt", "vtt"],
-            "export": ["fcproj", "mp4", "mov", "wav", "aiff", "png", "gif"]
-        }))
-    });
+    install_sync_fn(&io_obj, "formats", |_, _| js_from_json(&io_formats_json()));
 
     let h = host.clone();
     install_async_fn(&io_obj, "import", move |name_val, bytes_val| {
