@@ -333,7 +333,11 @@ mod web {
         }
 
         // Enforce WgpuSetup::Existing only (never allocate a second WebGL context outside @fogbreak/gpu-budget).
-        let web_options = eframe::WebOptions::default();
+        let existing = mount::ensure_existing_wgpu(&canvas)
+            .await
+            .map_err(|e| JsValue::from_str(&e))?;
+        let mut web_options = eframe::WebOptions::default();
+        web_options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(existing);
         let demo = !query_flag("empty");
 
         let audio_cell = Rc::new(RefCell::new(audio_host));
