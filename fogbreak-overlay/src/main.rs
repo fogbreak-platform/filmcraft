@@ -111,14 +111,18 @@ mod web {
         }
 
         fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-            if let Ok(mut w) = self.0.try_borrow_mut() {
+            if mount::is_active_primary_owner()
+                && let Ok(mut w) = self.0.try_borrow_mut()
+            {
                 w.logic(ctx, frame);
             }
         }
 
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             if let Ok(mut w) = self.0.try_borrow_mut() {
-                w.ui(ui, frame);
+                let (slice, chrome) = mount::primary_slice_and_chrome()
+                    .unwrap_or((w.panel_slice, w.chrome));
+                w.render_slice(ui, frame, slice, chrome);
             }
         }
     }
@@ -168,6 +172,41 @@ mod web {
     }
 
     impl WebApp {
+        pub fn dark(&self) -> bool {
+            *self.dark_state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub fn render_slice(
+            &mut self,
+            ui: &mut egui::Ui,
+            frame: &mut eframe::Frame,
+            slice: PanelSlice,
+            chrome: EmbeddedChrome,
+        ) {
+            let suppress = chrome.suppress_native_menus();
+            self.app.ui.show_menu_bar = !suppress;
+            self.app.ui.show_header = chrome.show_title_bar;
+            self.app.ui.show_status_bar = chrome.show_status_bar;
+            let dark = self.dark();
+            theme::apply_palette(ui.ctx(), dark);
+            if let Some(pk) = mount::panel_kind_for_slice(slice) {
+                let bg = if dark {
+                    theme::MONTEREY_SHALE
+                } else {
+                    theme::CARMEL_STONE
+                };
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(bg))
+                    .show(ui, |ui| {
+                        let rect = ui.max_rect();
+                        filmcraft_ui_egui::panels::show(&mut self.app, ui, pk, rect);
+                    });
+            } else {
+                self.app.ui.keys.maximized = None;
+                eframe::App::ui(&mut self.app, ui, frame);
+            }
+        }
+
         fn flush_saves(&self) {
             let paths =
                 std::mem::take(&mut *self.written.lock().unwrap_or_else(|e| e.into_inner()));
@@ -312,7 +351,7 @@ mod web {
         mount_opts: MountOptions,
         chrome: EmbeddedChrome,
         audio_host: Option<JsValue>,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(eframe::WebRunner, Option<egui::Context>), JsValue> {
         eframe::WebLogger::init(log::LevelFilter::Info).ok();
         theme::sync_document_theme(mount_opts.dark);
 
@@ -341,11 +380,15 @@ mod web {
         let demo = !query_flag("empty");
 
         let audio_cell = Rc::new(RefCell::new(audio_host));
-        let started = eframe::WebRunner::new()
+        let ctx_slot: Rc<RefCell<Option<egui::Context>>> = Rc::new(RefCell::new(None));
+        let ctx_for_runner = Rc::clone(&ctx_slot);
+        let runner = eframe::WebRunner::new();
+        let started = runner
             .start(
                 canvas.clone(),
                 web_options,
                 Box::new(move |cc| {
+                    *ctx_for_runner.borrow_mut() = Some(cc.egui_ctx.clone());
                     let host = audio_cell.borrow_mut().take();
                     let shared = build_shell(
                         cc,
@@ -365,7 +408,9 @@ mod web {
             .await;
 
         finish_boot(&canvas_for_err, started.clone());
-        started
+        started?;
+        let ctx = ctx_slot.borrow().clone();
+        Ok((runner, ctx))
     }
 
     pub fn run() {

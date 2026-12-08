@@ -133,6 +133,71 @@ fn query_flag(name: &str) -> bool {
     web_sys::window().and_then(|w| w.location().search().ok()).and_then(|s| web_sys::UrlSearchParams::new_with_str(&s).ok()).is_some_and(|p| p.has(name))
 }
 
+#[derive(Clone, Debug)]
+struct WebDisplay;
+
+impl eframe::wgpu::rwh::HasDisplayHandle for WebDisplay {
+    fn display_handle(
+        &self,
+    ) -> Result<eframe::wgpu::rwh::DisplayHandle<'_>, eframe::wgpu::rwh::HandleError> {
+        Ok(eframe::wgpu::rwh::DisplayHandle::web())
+    }
+}
+
+async fn ensure_existing_wgpu(
+    canvas: &web_sys::HtmlCanvasElement,
+    force_webgl: bool,
+) -> Result<eframe::egui_wgpu::WgpuSetupExisting, String> {
+    let backends = if force_webgl {
+        eframe::wgpu::Backends::GL
+    } else {
+        eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL
+    };
+    let descriptor = eframe::wgpu::InstanceDescriptor {
+        backends,
+        display: Some(Box::new(WebDisplay)),
+        ..eframe::wgpu::InstanceDescriptor::new_without_display_handle().with_env()
+    };
+    let instance = eframe::wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
+    let surface = instance
+        .create_surface(eframe::wgpu::SurfaceTarget::Canvas(canvas.clone()))
+        .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
+    let adapter = instance
+        .request_adapter(&eframe::wgpu::RequestAdapterOptions {
+            power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("failed to request wgpu adapter: {e}"))?;
+    let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+        eframe::wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        eframe::wgpu::Limits::default()
+    };
+    let max_tex = 8192.min(adapter.limits().max_texture_dimension_2d);
+    let required_limits = eframe::wgpu::Limits {
+        max_texture_dimension_2d: max_tex,
+        ..base_limits
+    };
+    let (device, queue) = adapter
+        .request_device(&eframe::wgpu::DeviceDescriptor {
+            label: Some("filmcraft-web-wgpu-device"),
+            required_limits,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("failed to request wgpu device: {e}"))?;
+    drop(surface);
+    Ok(eframe::egui_wgpu::WgpuSetupExisting {
+        instance,
+        adapter,
+        device,
+        queue,
+    })
+}
+
 /// Entry point (called by the page's bootstrap script once the wasm module is instantiated).
 #[wasm_bindgen]
 pub async fn start(canvas_id: String) -> Result<(), JsValue> {
@@ -170,11 +235,10 @@ pub async fn start(canvas_id: String) -> Result<(), JsValue> {
     let mut web_options = eframe::WebOptions::default();
     // `?webgl`: WebGL2 only. The page reloads with it when starting on WebGPU fails (an adapter
     // whose device can't be created, a driver the browser rejects…); see `index.html`.
-    if query_flag("webgl")
-        && let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut web_options.wgpu_options.wgpu_setup
-    {
-        c.instance_descriptor.backends = eframe::wgpu::Backends::GL;
-    }
+    let existing = ensure_existing_wgpu(&canvas, query_flag("webgl"))
+        .await
+        .map_err(|e| JsValue::from_str(&e))?;
+    web_options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(existing);
     let runner = eframe::WebRunner::new();
     let host_for_app = host.clone();
     let started = runner
