@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use filmcraft_project::TrackKind;
-use filmcraft_ui_egui::dock::PanelKind;
+use filmcraft_ui_egui::{AudioOut as _, dock::PanelKind};
 use fogbreak_craft_mount::{
     AUDIO_HOST_SAMPLE_RATE_HZ, HitTarget, HitTestBox, HitTestResult, MountHandleRecord,
     MountLifecycleState, MountOptions, MountRegistry, PanelSlice, REQUIRES_COOP_COEP,
